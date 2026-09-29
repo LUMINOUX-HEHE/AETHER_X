@@ -89,6 +89,34 @@ class Synapse:
 
 
 # --------------------------------------------------------------------------
+# --------------------------------------------------------------------------
+# Term: a learnable sigma-pi (product) term over a subset of inputs.
+#
+# A purely linear neuron provably cannot represent XOR / parity
+# (Minsky-Papert). A product term can. Adding a handful of learnable terms is
+# the cheapest structural change that makes the unit functionally complete,
+# and a term costs len(subset)-1 multiplies -- far less than a hidden layer.
+# This is the "sigma-pi" half of the 2045 unit.
+# --------------------------------------------------------------------------
+@dataclass
+class Term:
+    subset: tuple
+    value: float = 0.0
+    last_prod: float = 0.0
+    m: float = 0.0
+    g2: float = 0.0
+    n: int = 0
+
+    def update(self, signal: float, lr: float,
+               b1: float = 0.9, b2: float = 0.999, eps: float = 1e-8) -> None:
+        self.n += 1
+        self.m = b1 * self.m + (1.0 - b1) * signal
+        self.g2 = b2 * self.g2 + (1.0 - b2) * signal * signal
+        m_hat = self.m / (1.0 - b1 ** self.n)
+        v_hat = self.g2 / (1.0 - b2 ** self.n)
+        self.value += lr * m_hat / (math.sqrt(v_hat) + eps)
+
+
 # Energy model: a simple, explicit proxy for joules. Not physics-accurate,
 # but monotonic in the things that actually cost power, so it is useful as
 # a tuning objective.
@@ -142,8 +170,14 @@ class Neuron2045:
     prune_eps: float = 0.01
     struct_cooldown: int = 25
     normalize: bool = False
+    precise: bool = False       # ablation: fp weights, no quantization/drift
+    use_adam: bool = True       # ablation: Adam vs fixed-lr delta
+    terms_only: bool = False    # skip the linear pool, use sigma-pi terms only
+    learn_terms: bool = True    # gradient-tune the sigma-pi term weights
+    term_lr: float = 0.1
 
     synapses: list[Synapse] = field(init=False)
+    terms: list = field(default_factory=list)   # list[Term] sigma-pi terms
     bias: float = 0.0
     bias_m: float = 0.0
     bias_g2: float = 0.0
@@ -177,6 +211,15 @@ class Neuron2045:
                     src=random.randrange(self.n_in),
                     delay=random.randrange(self.max_delay + 1),
                     value=0.0, active=False))
+        # if the pool can cover every (input, delay) tap, wire it all up:
+        # delay is then just another parameter the neuron can learn.
+        if self.max_synapses >= self.n_in * (self.max_delay + 1):
+            for s in self.synapses:
+                s.active = True
+        if self.precise:
+            for s in self.synapses:
+                s.levels = 1 << 20
+                s.drift = 0.0
         self._x = [0.0] * self.n_in
         self._hist = [[0.0] * self.n_in for _ in range(self.max_delay + 1)]
         self._mean = [0.0] * self.n_in
@@ -186,6 +229,7 @@ class Neuron2045:
         """Input vector `delay` ticks ago (0 = present)."""
         if delay <= 0:
             return self._x
+        # before x_t is pushed, _hist ends at x_{t-1}; x_{t-d} is len - d
         idx = len(self._hist) - delay
         if idx < 0:
             return self._hist[0]
@@ -221,16 +265,24 @@ class Neuron2045:
         drive = self.bias
         visited = 0
         nonzero = 0
-        for s in self.synapses:
-            if not s.active:
-                continue
-            visited += 1
-            xi = self._tap(s.delay)[s.src]
-            s.last_x = xi
-            if xi != 0.0:                 # sparse: zero input costs nothing
-                drive += s.read() * xi
-                nonzero += 1
-                s.age()
+        if not self.terms_only:
+            for s in self.synapses:
+                if not s.active:
+                    continue
+                visited += 1
+                xi = self._tap(s.delay)[s.src]
+                s.last_x = xi
+                if xi != 0.0:             # sparse: zero input costs nothing
+                    drive += s.read() * xi
+                    nonzero += 1
+                    s.age()
+        for tm in self.terms:             # sigma-pi (parity) terms
+            prod = 1.0
+            for i in tm.subset:
+                prod *= self._x[i]
+            tm.last_prod = prod
+            drive += tm.value * prod
+            nonzero += max(0, len(tm.subset) - 1)
         self.ops_active += visited
         self.ops_nonzero += nonzero
         self.ops_dense += self.max_synapses
@@ -269,6 +321,21 @@ class Neuron2045:
         No backprop, no autograd graph.
         """
         delta = target - float(self._last_spike)
+        if self.terms and self.learn_terms:
+            for tm in self.terms:
+                tm.update(delta * tm.last_prod, self.term_lr)
+        if not self.use_adam:
+            # ablation: plain fixed-lr delta, same as the dense baseline
+            self.bias += self.lr * delta - self.weight_decay * self.bias
+            for s in self.synapses:
+                if not s.active:
+                    continue
+                xi = s.last_x
+                if xi == 0.0:
+                    continue
+                s.write(s.read() + self.lr * delta * xi
+                        - self.weight_decay * s.read())
+            return delta
         # Adam on the bias, mirrored from Synapse.update
         self.bias_n += 1
         self.bias_m = 0.9 * self.bias_m + 0.1 * delta
@@ -285,6 +352,60 @@ class Neuron2045:
                 continue
             s.update(delta * xi, self.lr, b1=self.momentum, wd=self.weight_decay)
         return delta
+
+    # -- sigma-pi parity: polynomial-time recovery (GF(2) elimination) ------
+    def discover_parity_gf2(self, X: list[list[float]],
+                            y_pm: list[float]) -> list:
+        """Recover the parity subset with Gaussian elimination over GF(2).
+
+        O(m * n^2): works for large n where the Walsh transform is hopeless.
+        Inputs must be +-1; y_pm in {+1,-1}. Returns [(subset, weight)].
+        """
+        # solve for coefficients a_i with parity(x) = sum a_i * b_i (mod 2),
+        # where b_i = (1 - x_i)/2 in {0,1}. One extra unknown for the constant.
+        rows = []
+        rhs = []
+        for x, y in zip(X, y_pm):
+            row = [0] * (self.n_in + 1)
+            for i, xi in enumerate(x):
+                row[i] = 1 if xi < 0 else 0
+            row[self.n_in] = 1                      # constant term
+            rows.append(row)
+            rhs.append(0 if y > 0 else 1)           # parity 0 -> +1
+        m = len(rows)
+        ncol = self.n_in + 1
+        piv = [-1] * ncol
+        r = 0
+        for c in range(ncol):
+            sel = -1
+            for i in range(r, m):
+                if rows[i][c]:
+                    sel = i
+                    break
+            if sel < 0:
+                continue
+            rows[r], rows[sel] = rows[sel], rows[r]
+            rhs[r], rhs[sel] = rhs[sel], rhs[r]
+            for i in range(m):
+                if i != r and rows[i][c]:
+                    for j in range(c, ncol):
+                        rows[i][j] ^= rows[r][j]
+                    rhs[i] ^= rhs[r]
+            piv[c] = r
+            r += 1
+            if r == m:
+                break
+        # read off one exact solution: free columns -> 0
+        sol = [0] * ncol
+        for c in range(ncol):
+            if piv[c] >= 0:
+                sol[c] = rhs[piv[c]]
+        const = sol[self.n_in]
+        subset = tuple(i for i in range(self.n_in) if sol[i])
+        # y = prod(x_subset) * (-1)^const  (derived from b_i=(1-x_i)/2)
+        sign = -1.0 if const else 1.0
+        self.terms = [Term(subset=subset, value=sign)]
+        return self.terms
 
     # -- structural plasticity ---------------------------------------------
     def adapt_structure(self, error: float) -> str:
@@ -327,6 +448,55 @@ class Neuron2045:
                 self.last_struct_tick = self.ticks
                 return f"-syn (src{weakest.src})"
         return "stable"
+
+    def reset_dynamic(self) -> None:
+        """Reset streaming state for a fresh, leak-free evaluation episode."""
+        self.potential = 0.0
+        self.refractory_until = -1
+        self._hist = [[0.0] * self.n_in for _ in range(self.max_delay + 1)]
+
+    def predict(self, x: list[float]) -> int:
+        """Inference-only spike for a static input (no state mutation)."""
+        xf = self._fit(x)
+        drive = self.bias
+        if not self.terms_only:
+            for s in self.synapses:
+                if s.active:
+                    drive += s.read() * xf[s.src]
+        for tm in self.terms:
+            prod = 1.0
+            for i in tm.subset:
+                prod *= xf[i]
+            drive += tm.value * prod
+        return 1 if drive >= self.threshold else 0
+
+    def evaluate(self, seq: list[list[float]]) -> list[int]:
+        """Replay a temporal sequence through the real inference path.
+
+        `predict` is static (delay-0 only) and is WRONG for any neuron that
+        learned non-zero delays. This is the correct way to score a trained
+        unit on a stream: it uses the delay line, refractory state and leaky
+        membrane exactly as `step` does, then restores all counters, dynamic
+        state and weights so a later energy/time measurement is untouched.
+        """
+        snap = (self.ticks, self.spikes, self.ops_active,
+                self.ops_nonzero, self.ops_dense)
+        vals = [s.value for s in self.synapses]
+        self.reset_dynamic()
+        out = []
+        for x in seq:
+            s, _, _ = self.step(x)
+            out.append(s)
+        (self.ticks, self.spikes, self.ops_active,
+         self.ops_nonzero, self.ops_dense) = snap
+        for s, v in zip(self.synapses, vals):
+            s.value = v
+        return out
+
+    def param_count(self) -> int:
+        """Learnable scalars: active linear synapses + terms + bias."""
+        syn = sum(1 for s in self.synapses if s.active)
+        return syn + len(self.terms) + 1
 
     # -- sleep / consolidation ---------------------------------------------
     def consolidate(self, replay: list[tuple[list[float], float]], passes: int = 1) -> None:

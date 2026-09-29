@@ -1,0 +1,18 @@
+C:\Users\Sahil\AppData\Local\Programs\Python\Python310\lib\site-packages\sklearn\neural_network\_multilayer_perceptron.py:781: ConvergenceWarning: Stochastic Optimizer: Maximum iterations (400) reached and the optimization hasn't converged yet.
+  warnings.warn(
+C:\Users\Sahil\AppData\Local\Programs\Python\Python310\lib\site-packages\sklearn\neural_network\_multilayer_perceptron.py:781: ConvergenceWarning: Stochastic Optimizer: Maximum iterations (400) reached and the optimization hasn't converged yet.
+  warnings.warn(
+C:\Users\Sahil\AppData\Local\Programs\Python\Python310\lib\site-packages\sklearn\neural_network\_multilayer_perceptron.py:781: ConvergenceWarning: Stochastic Optimizer: Maximum iterations (400) reached and the optimization hasn't converged yet.
+  warnings.warn(
+========================================================================================================
+roadmap step 1 -- Cortex2045 vs baselines on NON-BOOLEAN tasks
+========================================================================================================
+        task |  C2045    MLP  skMLP   GBDT |  C mac  M mac |  C inf  M inf | Ckids
+----------------------------------------------------------------------------------
+      breast |  95.1%  95.1%  95.8%  95.1% |   29.2  992.0 |   0.55   2.23 |     0
+ interaction | 100.0%  96.1%  99.6% 100.0% |    2.0   96.0 |   0.65  12.42 |     0
+     parity5 | 100.0%  49.0%  57.6%  53.0% |    5.0  192.0 |   0.82  10.69 |     0
+      radial |  98.9%  98.0%  99.3%  99.0% |    5.9   96.0 |   2.96  11.15 |     0
+----------------------------------------------------------------------------------
+C2045=Cortex2045 (one object)  MLP=ours hidden32  skMLP=sklearn  GBDT=HistGradientBoosting
+mac = forward multiply-adds per sample; inf = ms over the test set; Ckids = neurons it grew
