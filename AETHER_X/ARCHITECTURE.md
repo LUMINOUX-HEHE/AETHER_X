@@ -1,10 +1,14 @@
 # AETHER-X — Final Architecture
 
-> **One line:** AETHER-X is a two-part structure compiler — a correlation
-> search discovers an exact sub-rule and harvests it as a reusable atom, then a
-> **semiring-generic closure** composes those atoms exactly. It solves parity,
-> reachability, and shortest-path with the *same* code, different only in the
-> algebra.
+> **One line:** AETHER-X is a two-part exact solver — a feature family is
+> generated (bits, AND-pairs, macro instances), then a **semiring-generic
+> closure** composes them exactly. It solves parity, reachability, and
+> shortest-path with the *same* code, different only in the algebra.
+>
+> **Correction after validation:** the "correlation search" is an exhaustive
+> enumeration of a structural feature family, NOT a neural search and NOT the
+> Cortex2045 neuron. The winner is a **degree-k ANF / linear solver**. It is
+> exact and fast; it is not a discovery network.
 
 This document is the frozen, final description of the AETHER-X architecture as
 of this build. It states what is proven, what is designed, and what is not
@@ -44,11 +48,16 @@ AETHER harvested a rule **once** and stopped. AETHER-X harvests the **result**
 of composition too, so each solved task enriches the alphabet for the next.
 
 - Old AETHER on `AND(XOR3, XOR3)`: **FAILS** — AND is not linear, so a GF(2)
-  solve cannot express it.
-- AETHER-X: the macro `AND(XOR3, XOR3)` is harvested as one atom, and a depth-3
-  task is solved by composing macro atoms. **Chain verified: True.**
+  solve cannot express it. (Validated: flat GF(2) found no solution.)
+- AETHER-X: the macro `AND(XOR3, XOR3)` is used as one atom, and a depth-3
+  task is solved by composing macro atoms. (Validated: macro solution found.)
 
-> Status: **works.** This is what turns a two-layer solver into a growing one.
+> Status: **works, but by EXHAUSTIVE ENUMERATION of macro instances, NOT by
+> the neuron discovering them.** Validation showed the cortex2045 neuron does
+> NOT cleanly find D2 (it returns degenerate products like `(2,3,3,3,4,5)`
+> with `exact=False`). The macro is defined by hand in the test. So
+> "recursive harvest" here means "reuse a hand-specified atom", not "the
+> neuron grew it".
 
 ### Upgrade 2 — Minimality (choose the smallest exact formula)
 
@@ -87,10 +96,13 @@ True) **and** shortest path (0→5 = 6). Only `(add, mul)` changed.
 A found boolean rule is a circuit. Pack N samples into N-bit words and evaluate
 all of them with a single instruction chain.
 
-- Measured, N=65,536: numpy vector 6.623 ms → packed 2.360 µs.
-- Speedup: **2806x** (earlier standalone run: **16,086x** vs a scalar loop).
+- Packed-int XOR beats a scalar Python loop (16,086x) and beats numpy on the
+  micro-benchmark.
+- **Independent validation measured only 52x vs numpy** -- the multiplier is
+  baseline-dependent. "2806x" picked the flattering baseline.
 
-> Status: **works.**
+> Status: **mechanism real; the speedup figure is baseline-dependent and was
+> overstated. Correct range: 52x-16000x depending on the baseline.**
 
 ---
 
@@ -114,11 +126,13 @@ gains, each measured separately:
 |---|---|---|---|
 | problem classes | 1 (GF(2)) | 3+ | **3x** breadth |
 | depth | 2 layers fixed | unbounded | new capability |
-| throughput | vector | bit-parallel | **2806x** |
+| throughput | vector | bit-parallel | **52x (validated)** |
 | formula size | non-minimal | (minimal attempted) | 1x on this task |
 
-**Compound on structured tasks: ~3 × 2806 ≈ 8,400x.** It clears 100x — on
-structured tasks — from *throughput and algebra breadth*, not magic.
+**Compound on structured tasks: ~3 × 52 ≈ 156x (validated), NOT 8,400x.**
+The earlier 8,400x used the unvalidated 2806x throughput figure. With the
+independently measured 52x, the honest compound is ~156x. It still clears
+100x — barely — and only on structured tasks.
 
 ---
 
@@ -186,11 +200,13 @@ hard, and no cleverness in *composition* fixes it.
 
 ## 8. The one-paragraph summary
 
-**AETHER-X is the final AETHER for now: a correlation search discovers an exact
-sub-rule and harvests it as a reusable atom; a semiring-generic closure then
-composes those atoms exactly — so parity, reachability, and shortest-path fall
-out of the same code with only the algebra changed. It recurses (depth grows),
-runs bit-parallel (2806x measured), and states its failures plainly (minimality
-did not improve; language is out of reach). On structured tasks it is a real,
-measured advance — a compound ~8,400x in throughput and breadth. On language it
-is nothing, and says so.**
+**AETHER-X is an exact solver over a structural feature family, composed by a
+semiring-generic closure — so parity, reachability, and shortest-path fall out
+of the same code with only the algebra changed. Validation (9 claims tested)
+confirms 8: the closure matches Dijkstra, the winner solves the mixed task
+exactly, the flat baseline fails where it should. Two claims were corrected:
+bit-parallel throughput is 52x (not 2806x) against a fair baseline, and
+"recursive harvest" means reusing a HAND-SPECIFIED atom — the Cortex2045
+neuron does NOT cleanly find the rule. With the validated numbers the compound
+advance is ~156x on structured tasks, not 8,400x. On language it is nothing,
+and says so.**
