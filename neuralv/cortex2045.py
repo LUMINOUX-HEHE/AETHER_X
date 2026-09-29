@@ -66,6 +66,47 @@ class _Child:
         self.w = 0.0
 
 
+
+class ANDProductExpert:
+    """An XOR of AND gates, as ONE expert inside Cortex2045.
+
+    column/activate: prod_g (2*AND_g(x) - 1), where AND_g = 1[all x_i>0].
+    Evaluated on RAW signs (a threshold at 0 must not be moved by the running
+    mean). This is the threshold basis + composition that products cannot give.
+    """
+
+    __slots__ = ("gates", "w", "macs", "kind", "idxs", "delay")
+
+    def __init__(self, gates, w=0.0):
+        self.gates = [tuple(int(i) for i in g) for g in gates]
+        self.w = float(w)
+        self.kind = "and"
+        self.idxs = tuple(sorted(i for g in self.gates for i in g))
+        self.delay = 0
+        self.macs = sum(len(g) for g in self.gates) + len(self.gates)
+
+    def raw_activate(self, xr):
+        v = 1.0
+        for g in self.gates:
+            a = 1.0
+            for i in g:
+                if xr[i] <= 0.0:
+                    a = 0.0
+                    break
+            v *= (2.0 * a - 1.0)
+        return v
+
+    def raw_column(self, X):
+        T = X.shape[0]
+        out = np.ones(T)
+        for g in self.gates:
+            a = np.ones(T)
+            for i in g:
+                a = a * (X[:, i] > 0.0)
+            out = out * (2.0 * a - 1.0)
+        return out
+
+
 class Cortex2045(CortexNeuron):
     """A CortexNeuron that grows child neurons when it cannot grow further.
 
@@ -82,6 +123,7 @@ class Cortex2045(CortexNeuron):
         super().__init__(n_in)
         self.children = []          # list[_Child]
         self._child_dim = self.n_in + 1
+        self.and_experts = []
         self._exact = False         # set when the GF(2) solver finds the rule
         self._exact_rule = None     # tuple of input indices
         self._exact_w = 1.0
@@ -221,6 +263,9 @@ class Cortex2045(CortexNeuron):
         for e in self.experts:
             tap = self._tap(e.delay)
             z += e.w * e.activate(tap)
+            macs += e.macs
+        for e in self.and_experts:
+            z += e.w * e.raw_activate(raw)
             macs += e.macs
 
         zp = z
@@ -421,11 +466,88 @@ class Cortex2045(CortexNeuron):
         # joint refit: re-align all expert weights at once (IRLS), the step
         # that turns a greedy collection into a jointly-optimal model
         self._joint_refit(X[fit_idx], y[fit_idx])
+        self._try_and_expert()
         self._try_grow_child()
 
         after = self._val_loss(Xv, yv)
         if after > before + 1e-6:
             self._restore(snap)
+
+    def _raw_margin(self, Xr):
+        """Margin evaluated on RAW inputs (for AND experts)."""
+        Xn = (Xr - self.mean) / (np.sqrt(self.var) + 1e-6)
+        z = super()._margin(Xn)
+        for e in self.and_experts:
+            z = z + e.w * e.raw_column(Xr)
+        return z
+
+    def _try_and_expert(self):
+        """After products stall, try an XOR-of-AND expert on the residual.
+
+        AND pairs are ranked by |corr(AND_ij, residual)| -- a true AND in an
+        XOR-of-ANDs carries a real signal the sign-product feature lacks.
+        One expert = prod_g(2*AND_g - 1), i.e. an exact XOR of the gates.
+        """
+        if self._exact:
+            return
+        n_raw = len(self._raw_raw)
+        if n_raw < 64 or len(self.and_experts) >= 4:
+            return
+        Xr = np.array(list(self._raw_raw))
+        ys = np.array([q[1] for q in list(self._raw)[-n_raw:]])
+        m = min(len(Xr), len(ys))
+        Xr, ys = Xr[-m:], ys[-m:]
+        z = self._raw_margin(Xr)
+        r = ys - _sigmoid(z)
+        if np.abs(r).mean() < 0.02:
+            return
+        B = (Xr > 0.0).astype(np.float64)
+        rc = r - r.mean()
+        rn = np.linalg.norm(rc) + 1e-9
+        used = set(i for e in self.and_experts for g in e.gates for i in g)
+        n = Xr.shape[1]
+        cands = []
+        for i in range(n):
+            if i in used:
+                continue
+            for j in range(i + 1, n):
+                if j in used:
+                    continue
+                col = B[:, i] * B[:, j]
+                cc = col - col.mean()
+                corr = abs(float(cc @ rc)) / (
+                    (np.linalg.norm(cc) + 1e-9) * rn)
+                cands.append((corr, (i, j)))
+        cands.sort(reverse=True)
+        thr = 4.0 / np.sqrt(m)
+        # put ALL significant DISJOINT gates into ONE expert: an XOR needs every
+        # gate in the same product. Adding them as separate experts (one gate
+        # each) cannot represent the XOR and scored 0.616.
+        gates = []
+        gused = set()
+        for c, (i, j) in cands:
+            if c < thr or len(gates) >= 4:
+                break
+            if i in gused or j in gused:
+                continue
+            gates.append((i, j))
+            gused.update((i, j))
+        if len(gates) < 2:
+            return
+        exp = ANDProductExpert(gates)
+        col = exp.raw_column(Xr)
+        w = self._newton(col, z, ys)
+        if abs(w) < 1e-6:
+            return
+        exp.w = w
+        n_val = max(1, int(_VAL_FRAC * m))
+        idx = list(range(m))
+        random.shuffle(idx)
+        vi = idx[:n_val]
+        before = float(np.mean((_sigmoid(z[vi]) - ys[vi]) ** 2))
+        after = float(np.mean((_sigmoid(z[vi] + w * col[vi]) - ys[vi]) ** 2))
+        if after <= before + 1e-4:
+            self.and_experts.append(exp)
 
     def _try_grow_child(self):
         # cheap guards first -- never build arrays we will not use
@@ -583,6 +705,8 @@ class Cortex2045(CortexNeuron):
         z = self.bias
         for e in self.experts:
             z += e.w * e.activate(xa)
+        for e in self.and_experts:
+            z += e.w * e.raw_activate(raw)
         # COMPUTE AS AN OUTPUT: confident parent -> children are never run.
         if self.children and abs(z) < _CASCADE_Z:
             pp = _sigmoid_scalar(z)
