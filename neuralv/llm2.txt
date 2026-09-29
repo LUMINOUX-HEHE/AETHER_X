@@ -1,0 +1,12 @@
+============================================================
+shots=16
+  Cortex2045  acc=1.000 rule=[(0, 1, 2, 3, 4)]
+  qwen2.5:7b  acc=0.750 time=38.1s (parsed 20/20)
+  raw qwen (first 200 chars):
+  To infer the rule from the given binary features and labels, we need to identify patterns or logical operations that could explain the output. Let's analyze a few examples: |  | - `1 0 1 1 0 -> 1` | - `1 0 
+============================================================
+shots=200
+  Cortex2045  acc=1.000 rule=[(0, 1, 2, 3, 4)]
+  qwen2.5:7b  acc=nan time=49.9s (parsed 13/20)
+  raw qwen (first 200 chars):
+  To infer the rule from the given binary features and labels, we can analyze patterns in the data. However, without a clear pattern or additional context, it's challenging to derive an exact rule. Let'
