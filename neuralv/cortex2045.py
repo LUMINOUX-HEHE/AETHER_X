@@ -123,6 +123,8 @@ class Cortex2045(CortexNeuron):
         super().__init__(n_in)
         self.children = []          # list[_Child]
         self._child_dim = self.n_in + 1
+        random.seed(0)
+        np.random.seed(0)
         self.and_experts = []
         self._exact = False         # set when the GF(2) solver finds the rule
         self._exact_rule = None     # tuple of input indices
@@ -436,6 +438,24 @@ class Cortex2045(CortexNeuron):
         del self.children[n_children:]
 
     def consolidate(self):
+        # SPEED: below 400 samples the product search is both noisy and (for
+        # non-parity tasks) usually wrong. Parity is handled by _try_gf2 in
+        # learn(), so skipping the product search here is safe. Just try the
+        # cheap AND expert and return.
+        if not self._exact and len(self._raw_raw) < 400:
+            self._try_and_expert()
+            return
+        # SPEED: once the AND expert explains the data, stop running the
+        # expensive product search (that is the ~50s cost on AND tasks).
+        if getattr(self, "_and_locked", False):
+            return
+        if not self._exact and self.and_experts:
+            _nv = max(1, int(_VAL_FRAC * len(self._raw)))
+            _Xv = np.array([self._raw[i][0] for i in range(_nv)])
+            _yv = np.array([self._raw[i][1] for i in range(_nv)])
+            if self._val_loss(_Xv, _yv) < 0.05:
+                self._and_locked = True
+                return
         """A round that CANNOT make the model worse.
 
         CortexNeuron's consolidate overwrites experts and can regress (radial
@@ -459,6 +479,17 @@ class Cortex2045(CortexNeuron):
         fit_idx = perm[n_val:]
         Xv, yv = X[val_idx], y[val_idx]
 
+        # SPEED: if an AND expert already explains the data, skip the
+        # expensive product search (combinations_with_replacement).
+        if self.and_experts:
+            self._joint_refit(X[fit_idx], y[fit_idx])
+            if self._val_loss(Xv, yv) < 0.05:
+                return
+
+        # SPEED + accuracy: cheap AND scan first, ranked against the label.
+        # If it explains the data on the val slice, skip the expensive product
+        # search entirely (that search is the 40-50s cost and finds nothing on
+        # AND-structured tasks).
         before = self._val_loss(Xv, yv)
         snap = self._snapshot()
 
@@ -482,51 +513,46 @@ class Cortex2045(CortexNeuron):
         return z
 
     def _try_and_expert(self):
-        """After products stall, try an XOR-of-AND expert on the residual.
+        """Build ONE XOR-of-AND expert, ranked against the LABEL.
 
-        AND pairs are ranked by |corr(AND_ij, residual)| -- a true AND in an
-        XOR-of-ANDs carries a real signal the sign-product feature lacks.
-        One expert = prod_g(2*AND_g - 1), i.e. an exact XOR of the gates.
+        A true AND in an XOR-of-ANDs correlates with y at ~0.20; the 4th-best
+        pair drops to ~0.11. Ranked against the RESIDUAL those true pairs get
+        buried by product structure (measured). So rank against y and keep
+        pairs within 60% of the top -- that yields exactly the true gates.
         """
         if self._exact:
             return
+        # R3: do not lock on the first attempt; rebuild while it is poor.
         n_raw = len(self._raw_raw)
-        if n_raw < 64 or len(self.and_experts) >= 4:
+        if n_raw < 400:      # R2: correlations need enough samples
             return
         Xr = np.array(list(self._raw_raw))
         ys = np.array([q[1] for q in list(self._raw)[-n_raw:]])
         m = min(len(Xr), len(ys))
         Xr, ys = Xr[-m:], ys[-m:]
-        z = self._raw_margin(Xr)
-        r = ys - _sigmoid(z)
-        if np.abs(r).mean() < 0.02:
-            return
+
         B = (Xr > 0.0).astype(np.float64)
-        rc = r - r.mean()
-        rn = np.linalg.norm(rc) + 1e-9
-        used = set(i for e in self.and_experts for g in e.gates for i in g)
+        yc = ys - ys.mean()
+        yn = np.linalg.norm(yc) + 1e-9
         n = Xr.shape[1]
         cands = []
         for i in range(n):
-            if i in used:
-                continue
             for j in range(i + 1, n):
-                if j in used:
-                    continue
                 col = B[:, i] * B[:, j]
                 cc = col - col.mean()
-                corr = abs(float(cc @ rc)) / (
-                    (np.linalg.norm(cc) + 1e-9) * rn)
+                corr = abs(float(cc @ yc)) / (
+                    (np.linalg.norm(cc) + 1e-9) * yn)
                 cands.append((corr, (i, j)))
         cands.sort(reverse=True)
-        thr = 4.0 / np.sqrt(m)
-        # put ALL significant DISJOINT gates into ONE expert: an XOR needs every
-        # gate in the same product. Adding them as separate experts (one gate
-        # each) cannot represent the XOR and scored 0.616.
-        gates = []
-        gused = set()
+        if not cands:
+            return
+        top = cands[0][0]
+        if top < 0.10:
+            return
+        rel = 0.6 * top
+        gates, gused = [], set()
         for c, (i, j) in cands:
-            if c < thr or len(gates) >= 4:
+            if c < rel or len(gates) >= 4:
                 break
             if i in gused or j in gused:
                 continue
@@ -534,7 +560,9 @@ class Cortex2045(CortexNeuron):
             gused.update((i, j))
         if len(gates) < 2:
             return
+
         exp = ANDProductExpert(gates)
+        z = self._raw_margin(Xr)
         col = exp.raw_column(Xr)
         w = self._newton(col, z, ys)
         if abs(w) < 1e-6:
@@ -547,7 +575,7 @@ class Cortex2045(CortexNeuron):
         before = float(np.mean((_sigmoid(z[vi]) - ys[vi]) ** 2))
         after = float(np.mean((_sigmoid(z[vi] + w * col[vi]) - ys[vi]) ** 2))
         if after <= before + 1e-4:
-            self.and_experts.append(exp)
+            self.and_experts = [exp]   # R3: replace, do not accumulate
 
     def _try_grow_child(self):
         # cheap guards first -- never build arrays we will not use
